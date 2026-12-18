@@ -190,7 +190,7 @@ static void PrintHelp(void)
     static const char text[] =
         "\r\n=== Balance-Vehicle Dual Motor & Encoder Test (USART2 115200) ===\r\n"
         "Left  (AO1/AO2, PA8, PB12/13, EncA PA0/1): l/L = 0.4s +/- | a/A = 5s +/-\r\n"
-        "Right (BO1/BO2, PA9, PB14/15, EncB PA6/7): r/R = 0.4s +/- | t/T = 5s +/-\r\n"
+        "Right (BO1/BO2, PA11, PB14/15, EncB PA6/7): r/R = 0.4s +/- | t/T = 5s +/-\r\n"
         "Both  (Left + Right together)            : b/B = 3.0s +/-\r\n"
         "Duty / Control: 1..5 = 10%..50% | x or space = Emergency Stop\r\n"
         "IMU   (MPU6050 PB6/PB7, idle): g = one sample | i = stream 10Hz | G = gyro cal\r\n"
@@ -203,15 +203,15 @@ static void PrintDriverState(void)
 {
     static char buf[192];
     (void)snprintf(buf, sizeof(buf),
-                   ">> LEFT(A) : AIN1=%u AIN2=%u CCR1=%lu CH1=%u | RIGHT(B): BIN1=%u BIN2=%u CCR2=%lu CH2=%u\r\n",
+                   ">> LEFT(A) : AIN1=%u AIN2=%u CCR1=%lu CH1=%u | RIGHT(B): BIN1=%u BIN2=%u CCR4=%lu CH4=%u\r\n",
                    (unsigned int)HAL_GPIO_ReadPin(LEFT_AIN1_GPIO_Port, LEFT_AIN1_Pin),
                    (unsigned int)HAL_GPIO_ReadPin(LEFT_AIN2_GPIO_Port, LEFT_AIN2_Pin),
                    (unsigned long)__HAL_TIM_GET_COMPARE(&htim1, TIM_CHANNEL_1),
                    (unsigned int)((htim1.Instance->CCER & TIM_CCER_CC1E) != 0U),
                    (unsigned int)HAL_GPIO_ReadPin(RIGHT_BIN1_GPIO_Port, RIGHT_BIN1_Pin),
                    (unsigned int)HAL_GPIO_ReadPin(RIGHT_BIN2_GPIO_Port, RIGHT_BIN2_Pin),
-                   (unsigned long)__HAL_TIM_GET_COMPARE(&htim1, TIM_CHANNEL_2),
-                   (unsigned int)((htim1.Instance->CCER & TIM_CCER_CC2E) != 0U));
+                   (unsigned long)__HAL_TIM_GET_COMPARE(&htim1, TIM_CHANNEL_4),
+                   (unsigned int)((htim1.Instance->CCER & TIM_CCER_CC4E) != 0U));
     UartPrint(buf);
     (void)snprintf(buf, sizeof(buf),
                    ">> COMMON  : STBY=%u ARR=%lu CEN=%u MOE=%u | GPIOB ODR=%04lX IDR=%04lX\r\n",
@@ -229,8 +229,9 @@ static uint8_t SingleMotorPinsMatch(MotorId motor, int16_t duty)
     GPIO_TypeDef *port = (motor == MOTOR_LEFT) ? LEFT_AIN1_GPIO_Port : RIGHT_BIN1_GPIO_Port;
     uint16_t pin1 = (motor == MOTOR_LEFT) ? LEFT_AIN1_Pin : RIGHT_BIN1_Pin;
     uint16_t pin2 = (motor == MOTOR_LEFT) ? LEFT_AIN2_Pin : RIGHT_BIN2_Pin;
-    return HAL_GPIO_ReadPin(port, pin1) == (duty > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET) &&
-           HAL_GPIO_ReadPin(port, pin2) == (duty > 0 ? GPIO_PIN_RESET : GPIO_PIN_SET);
+    const int32_t electrical = Motor_ElectricalDuty(motor, duty);
+    return HAL_GPIO_ReadPin(port, pin1) == (electrical > 0 ? GPIO_PIN_SET : GPIO_PIN_RESET) &&
+           HAL_GPIO_ReadPin(port, pin2) == (electrical > 0 ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
 static uint8_t CheckControlPins(TestTarget target, int16_t duty)

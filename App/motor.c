@@ -18,7 +18,7 @@ static void Coast(MotorId motor)
     } else {
         HAL_GPIO_WritePin(RIGHT_BIN1_GPIO_Port,
                           RIGHT_BIN1_Pin | RIGHT_BIN2_Pin, GPIO_PIN_RESET);
-        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2,
+        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4,
                               __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U);
     }
 }
@@ -30,7 +30,7 @@ void Motor_EmergencyStop(void)
     enabled = 0U;
     if (pwm_ready != 0U) {
         __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
-        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 0U);
+        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 0U);
     }
     HAL_GPIO_WritePin(LEFT_AIN1_GPIO_Port,
                       LEFT_AIN1_Pin | LEFT_AIN2_Pin, GPIO_PIN_RESET);
@@ -42,11 +42,11 @@ HAL_StatusTypeDef Motor_Init(void)
 {
     Motor_EmergencyStop();
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
-    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 0U);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 0U);
     if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) {
         return HAL_ERROR;
     }
-    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2) != HAL_OK) {
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4) != HAL_OK) {
         (void)HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_1);
         return HAL_ERROR;
     }
@@ -74,7 +74,7 @@ HAL_StatusTypeDef Motor_Enable(void)
 
 HAL_StatusTypeDef Motor_SetSpeed(MotorId motor, int16_t duty_permille)
 {
-    int32_t duty = duty_permille;
+    int32_t duty = Motor_ElectricalDuty(motor, duty_permille);
     uint32_t channel;
     uint32_t compare;
     uint16_t pin;
@@ -90,7 +90,7 @@ HAL_StatusTypeDef Motor_SetSpeed(MotorId motor, int16_t duty_permille)
         return HAL_OK;
     }
 
-    channel = motor == MOTOR_LEFT ? TIM_CHANNEL_1 : TIM_CHANNEL_2;
+    channel = motor == MOTOR_LEFT ? TIM_CHANNEL_1 : TIM_CHANNEL_4;
     port = motor == MOTOR_LEFT ? LEFT_AIN1_GPIO_Port : RIGHT_BIN1_GPIO_Port;
     HAL_GPIO_WritePin(port,
                       motor == MOTOR_LEFT ? LEFT_AIN1_Pin | LEFT_AIN2_Pin

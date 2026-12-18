@@ -1,5 +1,7 @@
 # 命令行烧录、串口与右电机排查
 
+**版本说明（2026-12-15）：本文保留旧版 C8 / PA9 / CH2 / CCR2 的排查记录。当前实物按 C6T6A 配置，右轮已移到 PA11 / TIM1_CH4 / CCR4，PA9/PA10 用于蓝牙 USART1。当前接线、App 命令和测试步骤以 [README](README.md) 与 [蓝牙遥控说明](BLUETOOTH_REMOTE.md) 为准。**
+
 适用目录：`/home/xvsu/MCUproject/Balance-vehicle`。不要在红外工程目录编译、烧录。以下操作由你手动执行；本次仅生成了固件，没有自动烧录或发送电机运行命令。
 
 ## 这次串口记录说明了什么

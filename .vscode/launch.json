@@ -9,7 +9,7 @@
             "executable": "${workspaceFolder}/build/Debug/Balance-vehicle.elf",
             "servertype": "stutil",
             "interface": "swd",
-            "device": "STM32F103C8",
+            "device": "STM32F103C6",
             "armToolchainPath": "/usr/bin",
             "gdbPath": "/usr/bin/gdb",
             "runToEntryPoint": "main",

@@ -1,6 +1,6 @@
 # Balance-vehicle 引脚配置
 
-芯片：STM32F103C8T6，LQFP48。HSE 与 PLL 配置保留，SYSCLK 为 72 MHz；PA13/PA14 保留 Serial Wire。
+芯片：STM32F103C6T6A，LQFP48，32KB Flash / 10KB RAM。HSE 与 PLL 配置保留，SYSCLK 为 72 MHz；PA13/PA14 保留 Serial Wire。
 
 | 用途 | 引脚 | 外设/模式 | 代码标签 |
 | --- | --- | --- | --- |
@@ -9,7 +9,7 @@
 | 右轮编码器 A | PA6 | TIM3_CH1 | RIGHT_ENCODER_A |
 | 右轮编码器 B | PA7 | TIM3_CH2 | RIGHT_ENCODER_B |
 | 左轮 PWM | PA8 | TIM1_CH1 | LEFT_PWM |
-| 右轮 PWM | PA9 | TIM1_CH2 | RIGHT_PWM |
+| 右轮 PWM | PA11 | TIM1_CH4 | RIGHT_PWM |
 | 左电机 AIN1 | PB12 | GPIO 推挽输出 | LEFT_AIN1 |
 | 左电机 AIN2 | PB13 | GPIO 推挽输出 | LEFT_AIN2 |
 | 右电机 BIN1 | PB14 | GPIO 推挽输出 | RIGHT_BIN1 |
@@ -23,14 +23,14 @@
 ## 初始参数
 
 - TIM2/TIM3：Encoder TI1+TI2 模式，四倍频计数；PSC=0，ARR=65535，无输入滤波、无内部上下拉。
-- TIM1：PWM mode 1，高电平有效；PSC=0，ARR=3599，72 MHz / 3600 = 20 kHz；CH1/CH2 初始 CCR=0。
+- TIM1：PWM mode 1，高电平有效；PSC=0，ARR=3599，72 MHz / 3600 = 20 kHz；CH1/CH4 初始 CCR=0。
 - I2C1：100 kHz，7 位地址模式。
 - USART2：115200 baud，8 数据位、1 停止位、无校验、无硬件流控。
 - 电机方向脚和 STBY：初始化输出低电平。
 
 初始化代码由 CubeMX 生成在 `Core/Src/tim.c`、`i2c.c`、`usart.c`、`gpio.c`。引脚宏位于 `Core/Inc/main.h`。
 
-第一阶段应用位于 `App/motor.c`、`App/motor_test.c`：调用 `HAL_TIM_PWM_Start()` 启动 TIM1 CH1/CH2，上电保持 STBY 低；默认仅手动串口点动命令使能驱动。当前命令行烧录、串口与万用表排查步骤见 [CLI_AND_MOTOR_DEBUG.md](CLI_AND_MOTOR_DEBUG.md)，接线原理见 [MOTOR_TEST.md](MOTOR_TEST.md)。
+第一阶段应用位于 `App/motor.c`、`App/motor_test.c`：调用 `HAL_TIM_PWM_Start()` 启动 TIM1 CH1/CH4，上电保持 STBY 低；默认仅手动串口点动命令使能驱动。当前命令行烧录、串口与万用表排查步骤见 [CLI_AND_MOTOR_DEBUG.md](CLI_AND_MOTOR_DEBUG.md)，接线原理见 [MOTOR_TEST.md](MOTOR_TEST.md)。
 
 两路编码器已接入并验证：车轮一圈约 1000 个四倍频计数（`ENCODER_COUNTS_PER_REV`），串口每秒输出左右轮计数与 RPM。
 

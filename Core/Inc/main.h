@@ -81,7 +81,11 @@ void Error_Handler(void);
 #define RIGHT_BIN2_GPIO_Port GPIOB
 #define LEFT_PWM_Pin GPIO_PIN_8
 #define LEFT_PWM_GPIO_Port GPIOA
-#define RIGHT_PWM_Pin GPIO_PIN_9
+#define BT_TX_Pin GPIO_PIN_9
+#define BT_TX_GPIO_Port GPIOA
+#define BT_RX_Pin GPIO_PIN_10
+#define BT_RX_GPIO_Port GPIOA
+#define RIGHT_PWM_Pin GPIO_PIN_11
 #define RIGHT_PWM_GPIO_Port GPIOA
 #define MPU6050_SCL_Pin GPIO_PIN_6
 #define MPU6050_SCL_GPIO_Port GPIOB

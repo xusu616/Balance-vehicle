@@ -1,6 +1,8 @@
 # STM32 两轮自平衡小车
 
-主控：STM32F103C8T6；电机驱动：TB6612FNG。以下接线与当前 CubeMX 工程一致，按模块丝印连接，不代表排针顺序。
+主控实物：**STM32F103C6T6A，32KB Flash / 10KB RAM**；电机驱动：TB6612FNG。以下接线与当前 CubeMX 工程一致，按模块丝印连接，不代表排针顺序。
+
+**本次需改一根电机线：PWMB 从 PA9 移到 PA11。PA9 现在用于蓝牙 TX。**
 
 ## 核心板与电机驱动接线
 
@@ -9,7 +11,7 @@
 | PWMA | PA8（TIM1_CH1，左轮 PWM） |
 | AIN1 | PB12（左轮方向） |
 | AIN2 | PB13（左轮方向） |
-| PWMB | PA9（TIM1_CH2，右轮 PWM） |
+| PWMB | PA11（TIM1_CH4，右轮 PWM） |
 | BIN1 | PB14（右轮方向） |
 | BIN2 | PB15（右轮方向） |
 | STBY | PB0（高电平使能，低电平待机；不接 5V） |
