@@ -27,6 +27,7 @@
 /* USER CODE BEGIN Includes */
 #include "motor.h"
 #include "motor_test.h"
+#include "bluetooth.h"
 
 /* USER CODE END Includes */
 
@@ -96,12 +97,17 @@ int main(void)
   MX_TIM3_Init();
   MX_I2C1_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
   if (Motor_Init() != HAL_OK)
   {
     Error_Handler();
   }
   MotorTest_Init();
+  if (Bluetooth_Init() != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* USER CODE END 2 */
 

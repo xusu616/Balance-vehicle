@@ -49,6 +49,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/mpu6050.c
     App/balance.c
     App/motor_test.c
+    App/bluetooth.c
+    App/remote_control.c
 )
 
 # Add include paths

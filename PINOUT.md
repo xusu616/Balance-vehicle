@@ -19,6 +19,10 @@
 | MPU6050 SDA | PB7 | I2C1_SDA，复用开漏 | MPU6050_SDA |
 | 调试串口 TX | PA2 | USART2_TX | DEBUG_TX |
 | 调试串口 RX | PA3 | USART2_RX | DEBUG_RX |
+| 蓝牙 TX | PA9 | USART1_TX，9600 8N1 | BT_TX |
+| 蓝牙 RX | PA10 | USART1_RX，输入上拉 | BT_RX |
+
+C6 无 USART3；蓝牙接线和 App 命令见 [蓝牙遥控说明](BLUETOOTH_REMOTE.md)。**PWMB 须由原 PA9 改接 PA11**。
 
 ## 初始参数
 
@@ -26,6 +30,7 @@
 - TIM1：PWM mode 1，高电平有效；PSC=0，ARR=3599，72 MHz / 3600 = 20 kHz；CH1/CH4 初始 CCR=0。
 - I2C1：100 kHz，7 位地址模式。
 - USART2：115200 baud，8 数据位、1 停止位、无校验、无硬件流控。
+- USART1：9600、8N1、无流控，启用优先级 1 的全局中断。应用启动中断接收，反馈通过中断发送。
 - 电机方向脚和 STBY：初始化输出低电平。
 
 初始化代码由 CubeMX 生成在 `Core/Src/tim.c`、`i2c.c`、`usart.c`、`gpio.c`。引脚宏位于 `Core/Inc/main.h`。

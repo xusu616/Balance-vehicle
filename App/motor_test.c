@@ -3,6 +3,8 @@
 #include "encoder.h"
 #include "mpu6050.h"
 #include "balance.h"
+#include "bluetooth.h"
+#include "remote_control.h"
 #include "tim.h"
 #include "usart.h"
 #include <math.h>
@@ -37,6 +39,9 @@ static uint8_t imu_ready;
 static uint32_t imu_last_ms;
 static uint8_t balance_preview;
 static uint32_t balance_report_ms;
+static RemoteControl remote;
+static uint32_t remote_period_ms;
+static int16_t remote_applied_left, remote_applied_right;
 
 static void UartPrint(const char *msg)
 {
@@ -73,10 +78,142 @@ static uint8_t ReadCommand(uint8_t *command)
            *command != '\r' && *command != '\n';
 }
 
+static void RemoteStatus(void)
+{
+    char buf[144];
+    (void)snprintf(buf, sizeof(buf),
+        "[BT] %s target=%d,%d output=%d,%d rx=%lu err=%lu drop=%lu\r\n",
+        remote.enabled ? "BENCH" : "PREVIEW",
+        (int)remote.target_left, (int)remote.target_right,
+        (int)remote.output_left, (int)remote.output_right,
+        (unsigned long)bluetooth_stats.rx_bytes,
+        (unsigned long)bluetooth_stats.uart_errors,
+        (unsigned long)bluetooth_stats.rx_dropped);
+    Bluetooth_Send(buf);
+}
+
+static void StopAll(void)
+{
+    const uint32_t now = HAL_GetTick();
+    Motor_EmergencyStop();
+    RemoteControl_Disarm(&remote, now);
+    remote_applied_left = remote_applied_right = 0;
+    running = balance_preview = 0U;
+    stopped_at = now;
+}
+
+static void ArmRemote(void)
+{
+    const uint32_t now = HAL_GetTick();
+    if (running || balance_preview ||
+        (!remote.enabled && (uint32_t)(now - stopped_at) < TEST_REST_MS)) {
+        Bluetooth_Send("[BT] BUSY: stop the test/PD and wait 1s before E.\r\n");
+        return;
+    }
+    Motor_EmergencyStop();
+    RemoteControl_Arm(&remote, now);
+    remote_applied_left = remote_applied_right = 0;
+    remote_period_ms = now;
+    imu_stream = 0U;
+    Bluetooth_Discard(); /* Arming never executes old queued direction bytes. */
+    Bluetooth_Send("[BT] BENCH armed, wheels lifted only. F/B/L/R, S stop, X disarm.\r\n");
+}
+
+static void PollBluetooth(void)
+{
+    BluetoothByte byte;
+    if (Bluetooth_PollFault()) {
+        if (remote.enabled) StopAll();
+        Bluetooth_Send("[BT] UART error/overflow: stopped; check baud and wiring.\r\n");
+        return;
+    }
+    /* Bound work per main-loop pass even if a noisy sender streams bytes. */
+    for (unsigned int i = 0; i < 64U && Bluetooth_Read(&byte); ++i) {
+        const uint8_t command = byte.byte;
+        const uint32_t now = HAL_GetTick();
+        if (command == '\r' || command == '\n' || command == '\t') continue;
+        if (command == 'X' || command == 'x' || command == ' ') {
+            StopAll();
+            Bluetooth_Discard();
+            Bluetooth_Send("[BT] STOPPED / PREVIEW. Send E to arm again.\r\n");
+            return;
+        }
+        if (command == 'S') {
+            Motor_EmergencyStop();
+            RemoteControl_Stop(&remote, now);
+            remote_applied_left = remote_applied_right = 0;
+            running = balance_preview = 0U;
+            stopped_at = now;
+            RemoteStatus();
+            continue;
+        }
+        if (command == 'P') {
+            StopAll();
+            Bluetooth_Discard();
+            RemoteStatus();
+            return;
+        }
+        if (command == '?') {
+            RemoteStatus();
+            continue;
+        }
+        if ((uint32_t)(now - byte.received_ms) >= REMOTE_COMMAND_TIMEOUT_MS) {
+            if (remote.enabled) StopAll();
+            Bluetooth_Discard();
+            Bluetooth_Send("[BT] STALE command discarded. Send E to arm again.\r\n");
+            return;
+        }
+        if (command == 'E') {
+            ArmRemote();
+            return;
+        }
+        if (!RemoteControl_Request(&remote, command, byte.received_ms)) {
+            if (remote.enabled) StopAll();
+            Bluetooth_Discard();
+            Bluetooth_Send("[BT] ERR: use single ASCII E/F/B/L/R/S/X/P/?.\r\n");
+            return;
+        }
+        RemoteStatus();
+    }
+}
+
+static void UpdateRemoteMotors(void)
+{
+    const uint32_t now = HAL_GetTick();
+    if ((uint32_t)(now - remote_period_ms) < 10U) return;
+    remote_period_ms = now; /* No catch-up bursts after a delayed poll. */
+    if (RemoteControl_Update(&remote, now)) {
+        Motor_EmergencyStop();
+        remote_applied_left = remote_applied_right = 0;
+        stopped_at = now;
+        Bluetooth_Send("[BT] BENCH stopped. F/B/L/R to move, X to disarm.\r\n");
+        return;
+    }
+    if (remote.output_left == remote_applied_left &&
+        remote.output_right == remote_applied_right) return;
+    if (remote.output_left == 0 && remote.output_right == 0) {
+        Motor_EmergencyStop();
+        remote_applied_left = remote_applied_right = 0;
+        return;
+    }
+    HAL_StatusTypeDef status = Motor_Enable();
+    if (status == HAL_OK)
+        status = Motor_SetSpeed(MOTOR_LEFT, remote.output_left);
+    if (status == HAL_OK)
+        status = Motor_SetSpeed(MOTOR_RIGHT, remote.output_right);
+    if (status != HAL_OK) {
+        StopAll();
+        Bluetooth_Send("[BT] Motor error: stopped.\r\n");
+        return;
+    }
+    remote_applied_left = remote.output_left;
+    remote_applied_right = remote.output_right;
+}
+
 static void StartBalancePreview(void)
 {
     BalanceSample sample;
-    char angle[12];
+    char angle[16];
     char buf[72];
 
     if (imu_ready == 0U) {
@@ -115,7 +252,7 @@ static void PollBalancePreview(void)
 {
     uint8_t command;
     BalanceSample sample;
-    char buf[80], pitch[12], rate[12], error[12];
+    char buf[96], pitch[16], rate[16], error[16];
 
     if (ReadCommand(&command) != 0U && (command == 'x' || command == ' ')) {
         StopBalancePreview(">> PD preview OFF.\r\n");
@@ -153,7 +290,7 @@ static void PollBalancePreview(void)
 static void PrintImuLine(const MPU6050_Data *d, float angle_deg)
 {
     static char buf[192];
-    char ang[12], gx[12], gy[12], gz[12], ax[12], ay[12], az[12];
+    char ang[16], gx[16], gy[16], gz[16], ax[16], ay[16], az[16];
 
     FormatFixed(ang, sizeof(ang), angle_deg, 2);
     FormatFixed(gx, sizeof(gx), d->gyro_dps[0], 1);
@@ -173,7 +310,7 @@ static void PrintImuBias(void)
 {
     static char buf[128];
     float bias[3];
-    char bx[12], by[12], bz[12];
+    char bx[16], by[16], bz[16];
 
     MPU6050_GetGyroBias(bias);
     FormatFixed(bx, sizeof(bx), bias[0], 2);
@@ -195,6 +332,8 @@ static void PrintHelp(void)
         "Duty / Control: 1..5 = 10%..50% | x or space = Emergency Stop\r\n"
         "IMU   (MPU6050 PB6/PB7, idle): g = one sample | i = stream 10Hz | G = gyro cal\r\n"
         "PD    : p = preview, hold upright | x or space = exit\r\n"
+        "BT    (USART1 PA9/PA10 9600): e = enable BENCH remote, v = preview only\r\n"
+        "Phone : E arm once | F/B/L/R tap 350ms or repeat 100ms | S stop | X disarm | ? status\r\n"
         "Utils         : c = Clear encoders | d = GPIO/TIM1 state | ? = Help\r\n";
     UartPrint(text);
 }
@@ -316,6 +455,8 @@ void MotorTest_Init(void)
     imu_ready = 0U;
     imu_last_ms = stopped_at;
     balance_preview = 0U;
+    RemoteControl_Init(&remote);
+    remote_applied_left = remote_applied_right = 0;
 
     Motor_EmergencyStop();
     (void)Encoder_Init();
@@ -365,6 +506,25 @@ void MotorTest_Poll(void)
     uint32_t now = HAL_GetTick();
     uint32_t duration_ms = TEST_PULSE_MS;
 
+    PollBluetooth();
+    if (remote.enabled) {
+        UpdateRemoteMotors();
+        if (ReadCommand(&command)) {
+            if (command == 'x' || command == ' ' || command == 'v') {
+                StopAll();
+                Bluetooth_Discard();
+                UartPrint(">> BT PREVIEW, motors stopped.\r\n");
+            } else if (command == 'd') {
+                PrintDriverState();
+                RemoteStatus();
+            } else if (command == '?') {
+                PrintHelp();
+            }
+            /* No motor pulse, PD start or blocking IMU/calibration in BENCH mode. */
+        }
+        return;
+    }
+
     if (balance_preview != 0U) {
         PollBalancePreview();
         return;
@@ -392,7 +552,7 @@ void MotorTest_Poll(void)
         int16_t d_r = Encoder_GetDelta(MOTOR_RIGHT);
         int32_t tot_l = Encoder_GetTotal(MOTOR_LEFT);
         int32_t tot_r = Encoder_GetTotal(MOTOR_RIGHT);
-        static char buf[140];
+        static char buf[144];
 
         last_heartbeat_at = now;
 
@@ -424,9 +584,8 @@ void MotorTest_Poll(void)
     }
 
     if (command == 'x' || command == ' ') {
-        Motor_EmergencyStop();
-        running = 0U;
-        stopped_at = now;
+        StopAll();
+        Bluetooth_Discard();
         UartPrint(">> EMERGENCY STOP!\r\n");
         return;
     }
@@ -440,6 +599,17 @@ void MotorTest_Poll(void)
     }
     if (command == 'p') {
         StartBalancePreview();
+        return;
+    }
+    if (command == 'e' || command == 'E') {
+        ArmRemote();
+        UartPrint(">> BT mode request received; phone ? reports PREVIEW/BENCH.\r\n");
+        return;
+    }
+    if (command == 'v') {
+        StopAll();
+        Bluetooth_Discard();
+        UartPrint(">> BT PREVIEW, motors stopped.\r\n");
         return;
     }
     if (command == 'g') {
