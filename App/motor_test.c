@@ -37,7 +37,9 @@ static int32_t pulse_start_enc_l;
 static uint8_t imu_stream;
 static uint8_t imu_ready;
 static uint32_t imu_last_ms;
-static uint8_t balance_preview;
+static enum { PREVIEW_OFF, PREVIEW_PD, PREVIEW_SPEED } balance_preview;
+static uint8_t encoders_ready, measuring_forward;
+static uint16_t forward_start[2];
 static uint32_t balance_report_ms;
 static RemoteControl remote;
 static uint32_t remote_period_ms;
@@ -83,7 +85,7 @@ static void RemoteStatus(void)
     char buf[144];
     (void)snprintf(buf, sizeof(buf),
         "[BT] %s target=%d,%d output=%d,%d rx=%lu err=%lu drop=%lu\r\n",
-        remote.enabled ? "BENCH" : "PREVIEW",
+        remote.enabled ? "BENCH" : (balance_preview == PREVIEW_SPEED ? "PI-SIM" : "PREVIEW"),
         (int)remote.target_left, (int)remote.target_right,
         (int)remote.output_left, (int)remote.output_right,
         (unsigned long)bluetooth_stats.rx_bytes,
@@ -98,7 +100,8 @@ static void StopAll(void)
     Motor_EmergencyStop();
     RemoteControl_Disarm(&remote, now);
     remote_applied_left = remote_applied_right = 0;
-    running = balance_preview = 0U;
+    running = measuring_forward = 0U;
+    balance_preview = PREVIEW_OFF;
     stopped_at = now;
 }
 
@@ -112,6 +115,7 @@ static void ArmRemote(void)
     }
     Motor_EmergencyStop();
     RemoteControl_Arm(&remote, now);
+    measuring_forward = 0U;
     remote_applied_left = remote_applied_right = 0;
     remote_period_ms = now;
     imu_stream = 0U;
@@ -208,7 +212,7 @@ static void UpdateRemoteMotors(void)
     remote_applied_right = remote.output_right;
 }
 
-static void StartBalancePreview(void)
+static void StartBalancePreview(uint8_t with_speed)
 {
     BalanceSample sample;
     char angle[16];
@@ -219,11 +223,28 @@ static void StartBalancePreview(void)
         return;
     }
 
+    int8_t left = 0, right = 0;
+    if (with_speed) {
+        if (!measuring_forward) {
+            UartPrint(">> Send k, roll both wheels forward by hand, then q.\r\n");
+            return;
+        }
+        int16_t dl = (int16_t)(Encoder_GetRawCounter(MOTOR_LEFT) - forward_start[0]);
+        int16_t dr = (int16_t)(Encoder_GetRawCounter(MOTOR_RIGHT) - forward_start[1]);
+        if ((dl > -100 && dl < 100) || (dr > -100 && dr < 100)) {
+            UartPrint(">> Need >=100 forward counts on each wheel.\r\n");
+            return;
+        }
+        left = dl > 0 ? 1 : -1;
+        right = dr > 0 ? 1 : -1;
+    }
     Motor_EmergencyStop();
+    RemoteControl_Disarm(&remote, HAL_GetTick());
+    Bluetooth_Discard();
     imu_stream = 0U;
-    const BalanceStatus status = Balance_StartPreview(&sample);
+    const BalanceStatus status = Balance_StartPreview(&sample, left, right);
     if (status == BALANCE_NOT_UPRIGHT) {
-        UartPrint(">> PD: hold the car upright and still, then send p.\r\n");
+        UartPrint(">> Hold upright and still, then retry.\r\n");
         return;
     }
     if (status != BALANCE_SAMPLE_READY) {
@@ -231,18 +252,18 @@ static void StartBalancePreview(void)
         return;
     }
 
-    balance_preview = 1U;
+    measuring_forward = 0U;
+    balance_preview = with_speed ? PREVIEW_SPEED : PREVIEW_PD;
     balance_report_ms = HAL_GetTick();
     FormatFixed(angle, sizeof(angle), sample.target_deg, 2);
-    (void)snprintf(buf, sizeof(buf), ">> PD preview ON, target=%s deg, STBY=0. x to exit.\r\n", angle);
+    (void)snprintf(buf, sizeof(buf), ">> %s upright=%s signs=%d,%d STBY=0. x exits.\r\n",
+                   with_speed ? "PI+PD" : "PD", angle, left, right);
     UartPrint(buf);
 }
 
 static void StopBalancePreview(const char *message)
 {
-    Motor_EmergencyStop();
-    balance_preview = 0U;
-    stopped_at = HAL_GetTick();
+    StopAll();
     UartPrint(message);
 }
 
@@ -250,14 +271,20 @@ static void PollBalancePreview(void)
 {
     uint8_t command;
     BalanceSample sample;
-    char buf[96], pitch[16], rate[16], error[16];
+    char buf[112], pitch[16], rate[16], error[16], target_angle[16];
 
-    if (ReadCommand(&command) != 0U && (command == 'x' || command == ' ')) {
-        StopBalancePreview(">> PD preview OFF.\r\n");
-        return;
+    if (ReadCommand(&command)) {
+        if (command == 'x' || command == ' ') {
+            StopBalancePreview(">> PD preview OFF.\r\n");
+            return;
+        }
+        if (command == 'S') RemoteControl_Stop(&remote, HAL_GetTick());
     }
 
-    switch (Balance_PollPreview(&sample)) {
+    const uint32_t tick = HAL_GetTick();
+    if ((uint32_t)(tick - remote.received_ms) >= REMOTE_COMMAND_TIMEOUT_MS)
+        RemoteControl_Stop(&remote, tick);
+    switch (Balance_PollPreview(&sample, remote.forward, remote.turn)) {
     case BALANCE_WAITING:
         return;
     case BALANCE_SAMPLE_READY:
@@ -277,6 +304,14 @@ static void PollBalancePreview(void)
     if ((uint32_t)(now - balance_report_ms) >= PD_REPORT_PERIOD_MS) {
         balance_report_ms = now;
         FormatFixed(pitch, sizeof(pitch), sample.pitch_deg, 2);
+        if (balance_preview == PREVIEW_SPEED) {
+            FormatFixed(target_angle, sizeof(target_angle), sample.target_deg, 2);
+            (void)snprintf(buf, sizeof(buf), "SIM ref=%d cps=%ld pitch=%s target=%s u=%d turn=%d\r\n",
+                           (int)sample.reference_cps, (long)sample.measured_cps,
+                           pitch, target_angle, (int)sample.forward_permille, (int)sample.turn_permille);
+            UartPrint(buf);
+            return;
+        }
         FormatFixed(error, sizeof(error), sample.target_deg - sample.pitch_deg, 2);
         FormatFixed(rate, sizeof(rate), sample.rate_dps, 1);
         (void)snprintf(buf, sizeof(buf), "PD pitch=%s err=%s rate=%s u=%+d/1000\r\n",
@@ -330,6 +365,7 @@ static void PrintHelp(void)
         "Duty / Control: 1..5 = 10%..50% | x or space = Emergency Stop\r\n"
         "IMU   (MPU6050 PB6/PB7, idle): g = one sample | i = stream 10Hz | G = gyro cal\r\n"
         "PD    : p = preview, hold upright | x or space = exit\r\n"
+        "PI+PD : k, hand-roll both forward, q = preview only (STBY=0)\r\n"
         "BT    (USART1 PA9/PA10 9600): e = enable BENCH remote, v = preview only\r\n"
         "Phone : E arm once | F/B/L/R tap 350ms or repeat 100ms | S stop | X disarm | ? status\r\n"
         "Utils         : c = Clear encoders | d = GPIO/TIM1 state | ? = Help\r\n";
@@ -452,12 +488,13 @@ void MotorTest_Init(void)
     imu_stream = 0U;
     imu_ready = 0U;
     imu_last_ms = stopped_at;
-    balance_preview = 0U;
+    balance_preview = PREVIEW_OFF;
     RemoteControl_Init(&remote);
     remote_applied_left = remote_applied_right = 0;
 
     Motor_EmergencyStop();
-    (void)Encoder_Init();
+    encoders_ready = Encoder_Init() == HAL_OK;
+    measuring_forward = 0U;
 
     PrintHelp();
 
@@ -597,8 +634,20 @@ void MotorTest_Poll(void)
         UartPrint(">> Busy running, ignored (press x to stop).\r\n");
         return;
     }
-    if (command == 'p') {
-        StartBalancePreview();
+    if (command == 'k') {
+        if (!encoders_ready) {
+            UartPrint(">> Encoder init failed.\r\n");
+            return;
+        }
+        Motor_EmergencyStop();
+        forward_start[0] = Encoder_GetRawCounter(MOTOR_LEFT);
+        forward_start[1] = Encoder_GetRawCounter(MOTOR_RIGHT);
+        measuring_forward = 1U;
+        UartPrint(">> Roll both forward by hand, hold upright, send q.\r\n");
+        return;
+    }
+    if (command == 'p' || command == 'q') {
+        StartBalancePreview(command == 'q');
         return;
     }
     if (command == 'e' || command == 'E') {
@@ -659,6 +708,7 @@ void MotorTest_Poll(void)
         return;
     }
     if (command == 'c' || command == 'C') {
+        measuring_forward = 0U;
         Encoder_ResetAll();
         UartPrint(">> Both encoders cleared to 0.\r\n");
         return;
@@ -691,5 +741,6 @@ void MotorTest_Poll(void)
         UartPrint(">> Unknown cmd (send ? for help)\r\n");
         return;
     }
+    measuring_forward = 0U;
     StartPulse(target, duty, now, duration_ms);
 }

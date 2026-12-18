@@ -11,3 +11,7 @@ cc -std=c11 -Wall -Wextra -Werror -I"$project_dir/tests/fakes" -I"$project_dir/A
   "$project_dir/App/bluetooth.c" "$project_dir/tests/test_bluetooth.c" \
   -o "$test_dir/bluetooth"
 "$test_dir/bluetooth"
+cc -std=c11 -Wall -Wextra -Werror -I"$project_dir/tests/fakes" -I"$project_dir/App" \
+  "$project_dir/App/balance.c" "$project_dir/tests/test_balance.c" -lm \
+  -o "$test_dir/balance"
+"$test_dir/balance"

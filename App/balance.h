@@ -17,11 +17,15 @@ typedef struct {
     float pitch_deg;
     float rate_dps;
     int16_t forward_permille; /* Positive commands motion toward the nose. */
+    int16_t reference_cps;    /* Average wheel speed, encoder counts per second. */
+    int32_t measured_cps;
+    int16_t turn_permille;    /* Left = forward - turn, right = forward + turn. */
 } BalanceSample;
 
-/* Seed the filter and capture the hand-held upright pose as the target. */
-BalanceStatus Balance_StartPreview(BalanceSample *sample);
-/* Poll after a successful start. Any failure requires a new start. */
-BalanceStatus Balance_PollPreview(BalanceSample *sample);
+/* Both signs zero for PD alone, or measured +/-1 per wheel for speed PI. */
+BalanceStatus Balance_StartPreview(BalanceSample *sample, int8_t left_sign, int8_t right_sign);
+/* Only the signs of drive and turn are used. Zero requests a ramp to rest.
+ * Any failure requires a new start. Neither function touches motor outputs. */
+BalanceStatus Balance_PollPreview(BalanceSample *sample, int16_t drive, int16_t turn);
 
 #endif
