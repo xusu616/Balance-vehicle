@@ -3,6 +3,7 @@
 #include "encoder.h"
 #include "mpu6050.h"
 #include "balance.h"
+#include "angle_trial.h"
 #include "bluetooth.h"
 #include "remote_control.h"
 #include "tim.h"
@@ -37,7 +38,12 @@ static int32_t pulse_start_enc_l;
 static uint8_t imu_stream;
 static uint8_t imu_ready;
 static uint32_t imu_last_ms;
-static enum { PREVIEW_OFF, PREVIEW_PD, PREVIEW_SPEED } balance_preview;
+typedef enum { PREVIEW_OFF, PREVIEW_PD, PREVIEW_SPEED, PD_TRIAL } BalanceMode;
+static BalanceMode balance_mode;
+static TrialHold trial_hold;
+static float hold_value;
+static uint8_t trial_request;
+static void StartBalancePreview(BalanceMode mode);
 static uint8_t encoders_ready, measuring_forward;
 static uint16_t forward_start[2];
 static uint32_t balance_report_ms;
@@ -85,7 +91,7 @@ static void RemoteStatus(void)
     char buf[144];
     (void)snprintf(buf, sizeof(buf),
         "[BT] %s target=%d,%d output=%d,%d rx=%lu err=%lu drop=%lu\r\n",
-        remote.enabled ? "BENCH" : (balance_preview == PREVIEW_SPEED ? "PI-SIM" : "PREVIEW"),
+        remote.enabled ? "BENCH" : (balance_mode == PREVIEW_SPEED ? "PI-SIM" : "PREVIEW"),
         (int)remote.target_left, (int)remote.target_right,
         (int)remote.output_left, (int)remote.output_right,
         (unsigned long)bluetooth_stats.rx_bytes,
@@ -94,21 +100,65 @@ static void RemoteStatus(void)
     Bluetooth_Send(buf);
 }
 
+/* The phone can split any UART reply. Only a true ready event uses READY. */
+static void TrialStatusText(void)
+{
+    char msg[56], value[16];
+    if (AngleTrial_Status() == TRIAL_RUNNING) {
+        Bluetooth_Send("[PD] LIVE\r\n");
+    } else if (AngleTrial_Ready()) {
+        Bluetooth_Send("[PD] READY\r\n");
+    } else if (trial_hold == HOLD_STILL) {
+        (void)snprintf(msg, sizeof(msg), "[PD] HOLD %u/%u\r\n",
+                       (unsigned)AngleTrial_Progress(), TRIAL_STILL_SAMPLES);
+        Bluetooth_Send(msg);
+    } else {
+        FormatFixed(value, sizeof(value), hold_value, 2);
+        const char *label = trial_hold == HOLD_TILT ? "TILT" :
+                            trial_hold == HOLD_OFFSET ? "OFFSET" : "GYRO";
+        (void)snprintf(msg, sizeof(msg), "[PD] %s %s %s\r\n",
+                       label, value, trial_hold == HOLD_RATE ? "dps" : "deg");
+        Bluetooth_Send(msg);
+    }
+}
+
 static void StopAll(void)
 {
     const uint32_t now = HAL_GetTick();
     Motor_EmergencyStop();
+    AngleTrial_Reset();
+    trial_request = 0U;
     RemoteControl_Disarm(&remote, now);
     remote_applied_left = remote_applied_right = 0;
     running = measuring_forward = 0U;
-    balance_preview = PREVIEW_OFF;
+    balance_mode = PREVIEW_OFF;
     stopped_at = now;
+}
+
+static void EndTrial(const char *reason)
+{
+    uint8_t n;
+    const TrialRecord *log = AngleTrial_Log(&n);
+    const uint8_t was_live = AngleTrial_Status() != TRIAL_IDLE;
+    StopAll();
+    Bluetooth_Discard();
+    Bluetooth_Send(reason);
+    UartPrint(reason);
+    if (was_live) {
+        char line[80];
+        UartPrint("ms,err_cdeg,gyro_dps,pwm_per_mille\r\n");
+        for (uint8_t i = 0; i < n; ++i) {
+            (void)snprintf(line, sizeof(line), "%u,%d,%d,%d\r\n",
+                           log[i].elapsed_ms, log[i].error_cdeg, log[i].rate_dps, log[i].duty);
+            UartPrint(line);
+        }
+    }
 }
 
 static void ArmRemote(void)
 {
     const uint32_t now = HAL_GetTick();
-    if (running || balance_preview ||
+    if (running || balance_mode ||
         (!remote.enabled && (uint32_t)(now - stopped_at) < TEST_REST_MS)) {
         Bluetooth_Send("[BT] BUSY: stop the test/PD and wait 1s before E.\r\n");
         return;
@@ -127,7 +177,7 @@ static void PollBluetooth(void)
 {
     BluetoothByte byte;
     if (Bluetooth_PollFault()) {
-        if (remote.enabled || balance_preview || running) StopAll();
+        if (remote.enabled || balance_mode || running) StopAll();
         Bluetooth_Send("[BT] UART error/overflow: stopped; check baud and wiring.\r\n");
         return;
     }
@@ -136,6 +186,20 @@ static void PollBluetooth(void)
         const uint8_t command = byte.byte;
         const uint32_t now = HAL_GetTick();
         if (command == '\r' || command == '\n' || command == '\t') continue;
+        if (balance_mode == PD_TRIAL) {
+            if (command == '?') {
+                TrialStatusText();
+                continue;
+            }
+            if (command == '!' && AngleTrial_Status() == TRIAL_IDLE &&
+                (uint32_t)(now - byte.received_ms) < 100U) {
+                trial_request = AngleTrial_Ready();
+                if (!trial_request) TrialStatusText();
+                continue;
+            }
+            EndTrial("[PD] STOP\r\n");
+            return;
+        }
         if (command == 'X' || command == 'x' || command == ' ') {
             StopAll();
             Bluetooth_Discard();
@@ -160,9 +224,18 @@ static void PollBluetooth(void)
             continue;
         }
         if ((uint32_t)(now - byte.received_ms) >= REMOTE_COMMAND_TIMEOUT_MS) {
-            if (remote.enabled || balance_preview || running) StopAll();
+            if (remote.enabled || balance_mode || running) StopAll();
             Bluetooth_Discard();
             Bluetooth_Send("[BT] STALE command discarded. Send E to arm again.\r\n");
+            return;
+        }
+        if (command == 'H') {
+            if (remote.enabled || running || balance_mode || !imu_ready ||
+                (uint32_t)(now - stopped_at) < TEST_REST_MS) {
+                Bluetooth_Send("[PD] BUSY or IMU unavailable. X, wait 1s, retry H.\r\n");
+                return;
+            }
+            StartBalancePreview(PD_TRIAL);
             return;
         }
         if (command == 'E') {
@@ -170,7 +243,7 @@ static void PollBluetooth(void)
             return;
         }
         if (!RemoteControl_Request(&remote, command, byte.received_ms)) {
-            if (remote.enabled || balance_preview || running) StopAll();
+            if (remote.enabled || balance_mode || running) StopAll();
             Bluetooth_Discard();
             Bluetooth_Send("[BT] ERR: use single ASCII E/F/B/L/R/S/X/P/?.\r\n");
             return;
@@ -212,7 +285,7 @@ static void UpdateRemoteMotors(void)
     remote_applied_right = remote.output_right;
 }
 
-static void StartBalancePreview(uint8_t with_speed)
+static void StartBalancePreview(BalanceMode mode)
 {
     BalanceSample sample;
     char angle[16];
@@ -224,6 +297,7 @@ static void StartBalancePreview(uint8_t with_speed)
     }
 
     int8_t left = 0, right = 0;
+    const uint8_t with_speed = mode == PREVIEW_SPEED;
     if (with_speed) {
         if (!measuring_forward) {
             UartPrint(">> Send k, roll both wheels forward by hand, then q.\r\n");
@@ -243,6 +317,10 @@ static void StartBalancePreview(uint8_t with_speed)
     Bluetooth_Discard();
     imu_stream = 0U;
     const BalanceStatus status = Balance_StartPreview(&sample, left, right);
+    if (mode == PD_TRIAL && status != BALANCE_SAMPLE_READY) {
+        Bluetooth_Send(status == BALANCE_NOT_UPRIGHT ? "[PD] OFF: hold upright, retry H\r\n" :
+                                                       "[PD] OFF: IMU error\r\n");
+    }
     if (status == BALANCE_NOT_UPRIGHT) {
         UartPrint(">> Hold upright and still, then retry.\r\n");
         return;
@@ -253,9 +331,20 @@ static void StartBalancePreview(uint8_t with_speed)
     }
 
     measuring_forward = 0U;
-    balance_preview = with_speed ? PREVIEW_SPEED : PREVIEW_PD;
-    balance_report_ms = HAL_GetTick();
     FormatFixed(angle, sizeof(angle), sample.target_deg, 2);
+    if (mode == PD_TRIAL) {
+        if (fabsf(sample.pitch_deg) > TRIAL_START_DEG) {
+            (void)snprintf(buf, sizeof(buf), "[PD] OFF: TILT %s deg, level then H\r\n", angle);
+            Bluetooth_Send(buf);
+            return;
+        }
+        AngleTrial_Reset();
+        trial_request = 0U;
+        trial_hold = HOLD_STILL;
+        Bluetooth_Send("[PD] HOLD\r\n");
+    }
+    balance_mode = mode;
+    balance_report_ms = HAL_GetTick();
     (void)snprintf(buf, sizeof(buf), ">> %s upright=%s signs=%d,%d STBY=0. x exits.\r\n",
                    with_speed ? "PI+PD" : "PD", angle, left, right);
     UartPrint(buf);
@@ -273,7 +362,16 @@ static void PollBalancePreview(void)
     BalanceSample sample;
     char buf[112], pitch[16], rate[16], error[16], target_angle[16];
 
+    const uint8_t trial = balance_mode == PD_TRIAL;
+    if (trial && AngleTrial_Status() != TRIAL_IDLE && AngleTrial_Status() != TRIAL_RUNNING) {
+        EndTrial(AngleTrial_Status() == TRIAL_DONE ? "[PD] DONE 2s, OFF\r\n" : "[PD] feedback late, OFF\r\n");
+        return;
+    }
     if (ReadCommand(&command)) {
+        if (trial && command != '?') {
+            EndTrial("[PD] USB stop\r\n");
+            return;
+        }
         if (command == 'x' || command == ' ') {
             StopBalancePreview(">> PD preview OFF.\r\n");
             return;
@@ -284,7 +382,13 @@ static void PollBalancePreview(void)
     const uint32_t tick = HAL_GetTick();
     if ((uint32_t)(tick - remote.received_ms) >= REMOTE_COMMAND_TIMEOUT_MS)
         RemoteControl_Stop(&remote, tick);
-    switch (Balance_PollPreview(&sample, remote.forward, remote.turn)) {
+    const BalanceStatus status = Balance_PollPreview(&sample, remote.forward, remote.turn);
+    if (trial && status != BALANCE_WAITING && status != BALANCE_SAMPLE_READY) {
+        EndTrial(status == BALANCE_TILT_LIMIT ? "[PD] tilt, OFF\r\n" :
+                 status == BALANCE_SAMPLE_LATE ? "[PD] late, OFF\r\n" : "[PD] IMU error, OFF\r\n");
+        return;
+    }
+    switch (status) {
     case BALANCE_WAITING:
         return;
     case BALANCE_SAMPLE_READY:
@@ -300,11 +404,33 @@ static void PollBalancePreview(void)
         return;
     }
 
+    if (trial) {
+        if (AngleTrial_Status() == TRIAL_IDLE) {
+            const uint8_t ready = AngleTrial_Ready();
+            trial_hold = AngleTrial_Observe(&sample);
+            hold_value = trial_hold == HOLD_TILT ? sample.pitch_deg :
+                         trial_hold == HOLD_OFFSET ? sample.pitch_deg - sample.target_deg : sample.rate_dps;
+            if (ready != AngleTrial_Ready()) TrialStatusText();
+            if (!trial_request) return;
+            trial_request = 0U;
+            if (AngleTrial_Start() != TRIAL_RUNNING) {
+                EndTrial("[PD] start refused, OFF\r\n");
+                return;
+            }
+            Bluetooth_Send("[PD] LIVE 2s\r\n");
+        }
+        TrialStatus result = AngleTrial_Apply(&sample);
+        if (result != TRIAL_RUNNING) {
+            EndTrial(result == TRIAL_DONE ? "[PD] DONE 2s, OFF\r\n" :
+                     result == TRIAL_LIMIT ? "[PD] tilt/rate, OFF\r\n" : "[PD] driver/timing, OFF\r\n");
+        }
+        return;
+    }
     const uint32_t now = HAL_GetTick();
     if ((uint32_t)(now - balance_report_ms) >= PD_REPORT_PERIOD_MS) {
         balance_report_ms = now;
         FormatFixed(pitch, sizeof(pitch), sample.pitch_deg, 2);
-        if (balance_preview == PREVIEW_SPEED) {
+        if (balance_mode == PREVIEW_SPEED) {
             FormatFixed(target_angle, sizeof(target_angle), sample.target_deg, 2);
             (void)snprintf(buf, sizeof(buf), "SIM ref=%d cps=%ld pitch=%s target=%s u=%d turn=%d\r\n",
                            (int)sample.reference_cps, (long)sample.measured_cps,
@@ -367,6 +493,7 @@ static void PrintHelp(void)
         "PD    : p = preview, hold upright | x or space = exit\r\n"
         "PI+PD : k, hand-roll both forward, q = preview only (STBY=0)\r\n"
         "BT    (USART1 PA9/PA10 9600): e = enable BENCH remote, v = preview only\r\n"
+        "PD live: BT H, wait READY, ! runs 2s with support, X stops\r\n"
         "Phone : E arm once | F/B/L/R tap 350ms or repeat 100ms | S stop | X disarm | ? status\r\n"
         "Utils         : c = Clear encoders | d = GPIO/TIM1 state | ? = Help\r\n";
     UartPrint(text);
@@ -488,7 +615,7 @@ void MotorTest_Init(void)
     imu_stream = 0U;
     imu_ready = 0U;
     imu_last_ms = stopped_at;
-    balance_preview = PREVIEW_OFF;
+    balance_mode = PREVIEW_OFF;
     RemoteControl_Init(&remote);
     remote_applied_left = remote_applied_right = 0;
 
@@ -562,7 +689,7 @@ void MotorTest_Poll(void)
         return;
     }
 
-    if (balance_preview != 0U) {
+    if (balance_mode != 0U) {
         PollBalancePreview();
         return;
     }
@@ -647,7 +774,7 @@ void MotorTest_Poll(void)
         return;
     }
     if (command == 'p' || command == 'q') {
-        StartBalancePreview(command == 'q');
+        StartBalancePreview(command == 'q' ? PREVIEW_SPEED : PREVIEW_PD);
         return;
     }
     if (command == 'e' || command == 'E') {
