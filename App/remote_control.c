@@ -1,8 +1,18 @@
 #include "remote_control.h"
 
+_Static_assert(REMOTE_RAMP_DOWN_MS > 0 && REMOTE_RAMP_DOWN_MS <= REMOTE_COMMAND_TIMEOUT_MS,
+               "Ramp must fit inside the command watchdog");
+
 static uint8_t Opposite(int16_t a, int16_t b)
 {
     return (a < 0 && b > 0) || (a > 0 && b < 0);
+}
+
+static int16_t LimitDuty(int16_t value, int16_t limit)
+{
+    if (value > limit) return limit;
+    if (value < -limit) return -limit;
+    return value;
 }
 
 static void SetOutput(RemoteControl *s, int16_t left, int16_t right, uint32_t now)
@@ -22,20 +32,21 @@ void RemoteControl_Init(RemoteControl *s)
 
 void RemoteControl_Stop(RemoteControl *s, uint32_t now)
 {
+    if (s->target_left || s->target_right) s->stop_ms = now;
     s->forward = s->turn = 0;
     s->target_left = s->target_right = 0;
-    SetOutput(s, 0, 0, now);
 }
 
 void RemoteControl_Disarm(RemoteControl *s, uint32_t now)
 {
     RemoteControl_Stop(s, now);
+    SetOutput(s, 0, 0, now);
     s->enabled = 0U;
 }
 
 void RemoteControl_Arm(RemoteControl *s, uint32_t now)
 {
-    RemoteControl_Stop(s, now); /* Never replay a target received before arming. */
+    RemoteControl_Disarm(s, now); /* Never replay a target received before arming. */
     s->enabled = 1U;
 }
 
@@ -63,10 +74,25 @@ uint8_t RemoteControl_Update(RemoteControl *s, uint32_t now)
         SetOutput(s, 0, 0, now);
         return 0U;
     }
-    if ((s->target_left != 0 || s->target_right != 0) &&
-        (uint32_t)(now - s->received_ms) >= REMOTE_COMMAND_TIMEOUT_MS) {
+    /* A tap always ends by the original watchdog deadline. S can only shorten it. */
+    const uint8_t stopping = !s->target_left && !s->target_right;
+    if (stopping && !s->output_left && !s->output_right) return 0U;
+    const uint32_t age = now - s->received_ms;
+    const uint32_t elapsed = now - s->stop_ms;
+    if (age >= REMOTE_COMMAND_TIMEOUT_MS || (stopping && elapsed >= REMOTE_RAMP_DOWN_MS)) {
         RemoteControl_Stop(s, now);
+        SetOutput(s, 0, 0, now);
         return 1U;
+    }
+    uint32_t remaining = REMOTE_COMMAND_TIMEOUT_MS - age;
+    if (stopping && remaining > REMOTE_RAMP_DOWN_MS - elapsed)
+        remaining = REMOTE_RAMP_DOWN_MS - elapsed;
+    if (remaining > REMOTE_RAMP_DOWN_MS) remaining = REMOTE_RAMP_DOWN_MS;
+    const int16_t duty = (int16_t)(REMOTE_DUTY_PERMILLE * remaining / REMOTE_RAMP_DOWN_MS);
+    if (stopping) {
+        /* Ramp only wheels that were actually moving. Never revive a pending reversal. */
+        SetOutput(s, LimitDuty(s->output_left, duty), LimitDuty(s->output_right, duty), now);
+        return 0U;
     }
     if (Opposite(s->output_left, s->target_left) ||
         Opposite(s->output_right, s->target_right)) {
@@ -80,6 +106,6 @@ uint8_t RemoteControl_Update(RemoteControl *s, uint32_t now)
         SetOutput(s, 0, 0, now);
         return 0U;
     }
-    SetOutput(s, s->target_left, s->target_right, now);
+    SetOutput(s, LimitDuty(s->target_left, duty), LimitDuty(s->target_right, duty), now);
     return 0U;
 }

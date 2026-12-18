@@ -116,14 +116,14 @@ static void ArmRemote(void)
     remote_period_ms = now;
     imu_stream = 0U;
     Bluetooth_Discard(); /* Arming never executes old queued direction bytes. */
-    Bluetooth_Send("[BT] BENCH armed, wheels lifted only. F/B/L/R, S stop, X disarm.\r\n");
+    Bluetooth_Send("[BT] BENCH armed, wheels lifted only. F/B/L/R, S ramp stop, X disarm.\r\n");
 }
 
 static void PollBluetooth(void)
 {
     BluetoothByte byte;
     if (Bluetooth_PollFault()) {
-        if (remote.enabled) StopAll();
+        if (remote.enabled || balance_preview || running) StopAll();
         Bluetooth_Send("[BT] UART error/overflow: stopped; check baud and wiring.\r\n");
         return;
     }
@@ -139,11 +139,9 @@ static void PollBluetooth(void)
             return;
         }
         if (command == 'S') {
-            Motor_EmergencyStop();
-            RemoteControl_Stop(&remote, now);
-            remote_applied_left = remote_applied_right = 0;
-            running = balance_preview = 0U;
-            stopped_at = now;
+            RemoteControl_Stop(&remote, byte.received_ms);
+            /* A separate USB test pulse has no ramp controller. */
+            if (running) StopAll();
             RemoteStatus();
             continue;
         }
@@ -158,7 +156,7 @@ static void PollBluetooth(void)
             continue;
         }
         if ((uint32_t)(now - byte.received_ms) >= REMOTE_COMMAND_TIMEOUT_MS) {
-            if (remote.enabled) StopAll();
+            if (remote.enabled || balance_preview || running) StopAll();
             Bluetooth_Discard();
             Bluetooth_Send("[BT] STALE command discarded. Send E to arm again.\r\n");
             return;
@@ -168,7 +166,7 @@ static void PollBluetooth(void)
             return;
         }
         if (!RemoteControl_Request(&remote, command, byte.received_ms)) {
-            if (remote.enabled) StopAll();
+            if (remote.enabled || balance_preview || running) StopAll();
             Bluetooth_Discard();
             Bluetooth_Send("[BT] ERR: use single ASCII E/F/B/L/R/S/X/P/?.\r\n");
             return;
@@ -503,10 +501,10 @@ void MotorTest_Poll(void)
     uint8_t command;
     TestTarget target;
     int16_t duty;
-    uint32_t now = HAL_GetTick();
     uint32_t duration_ms = TEST_PULSE_MS;
 
     PollBluetooth();
+    const uint32_t now = HAL_GetTick();
     if (remote.enabled) {
         UpdateRemoteMotors();
         if (ReadCommand(&command)) {
@@ -514,11 +512,13 @@ void MotorTest_Poll(void)
                 StopAll();
                 Bluetooth_Discard();
                 UartPrint(">> BT PREVIEW, motors stopped.\r\n");
+            } else if (command == 'S') {
+                RemoteControl_Stop(&remote, now);
             } else if (command == 'd') {
                 PrintDriverState();
                 RemoteStatus();
             } else if (command == '?') {
-                PrintHelp();
+                UartPrint(">> BENCH: S ramp stop, x/v disarm, d state.\r\n");
             }
             /* No motor pulse, PD start or blocking IMU/calibration in BENCH mode. */
         }
@@ -583,7 +583,7 @@ void MotorTest_Poll(void)
         return;
     }
 
-    if (command == 'x' || command == ' ') {
+    if (command == 'x' || command == ' ' || command == 'S') {
         StopAll();
         Bluetooth_Discard();
         UartPrint(">> EMERGENCY STOP!\r\n");
